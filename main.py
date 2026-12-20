@@ -3,17 +3,19 @@
 Ekstrakcja naczyń krwionośnych z kolorowych zdjęć dna oka (proste, klasyczne metody)
 + ocena względem ground truth metrykami Dice i IoU.
 
-Potok przetwarzania:
+Potok przetwarzania (ustawienia domyślne):
   1. kanał zielony (naczynia mają w nim największy kontrast)
-  2. maska pola widzenia (FOV) - usunięcie czarnego tła
+  2. maska pola widzenia (FOV); tło poza FOV „rozlane” średnią sąsiadów (bez sztucznej krawędzi)
   3. CLAHE (wyrównanie histogramu) + filtr Gaussa
-  4. transformacja black-hat (wydobywa ciemne, cienkie struktury)
-  5. binaryzacja metodą Otsu
-  6. operacje morfologiczne + usunięcie małych obiektów
+  4. dwa detektory naczyń, uśrednione:
+     - transformacja black-hat (ciemne struktury węższe od elementu strukturalnego),
+     - wieloskalowy detektor linii (Nguyen i in. 2013; liczony na obrazie do 1000 px szerokości)
+  5. binaryzacja metodą Otsu (próg x 0.95)
+  6. usunięcie małych obiektów + domknięcie morfologiczne
 
 Użycie:
-  python retina_vessels.py segment  --input oko.jpg --output wynik.png
-  python retina_vessels.py evaluate --images data/images --gt data/masks --out results
+  python main.py segment  --input oko.jpg --output wynik.png
+  python main.py evaluate --images data/images --gt data/masks --out results
 """
 import argparse
 import csv
@@ -102,32 +104,105 @@ def get_fov(rgb):
     return filled.astype(bool)
 
 
-def frangi_vesselness(gray, scales=(1.0, 1.5, 2.5, 4.0)):
-    """Przybliżenie odpowiedzi Frangi dla ciemnych, tubularnych naczyń."""
-    gray = cv2.normalize(gray, None, 0, 1, cv2.NORM_MINMAX, cv2.CV_32F)
-    response = np.zeros_like(gray)
+def frangi_vesselness(gray, fov, scales=(1.0, 2.0, 3.0, 4.0), beta=0.5):
+    """Filtr Frangiego dla CIEMNYCH naczyń na jasnym tle (wieloskalowa analiza hesjanu).
 
+    Wartości własne hesjanu: |l1| <= |l2|. Przekrój ciemnego naczynia ma l2 > 0
+    (jasne tło po obu stronach), a wzdłuż naczynia l1 ~ 0.
+    Rb = l1/l2 (kształt: linia vs plama), S = sqrt(l1^2 + l2^2) (siła struktury),
+    c = połowa maksymalnego S w danej skali (jak w pracy Frangi i in., 1998).
+    Zwraca odpowiedź w zakresie 0..1 (0 poza FOV).
+    """
+    g = gray.astype(np.float32) / 255.0
+    response = np.zeros_like(g)
     for sigma in scales:
-        smoothed = cv2.GaussianBlur(gray, (0, 0), sigma)
-        dxx = cv2.Sobel(smoothed, cv2.CV_32F, 2, 0, ksize=3) * (sigma ** 2)
-        dyy = cv2.Sobel(smoothed, cv2.CV_32F, 0, 2, ksize=3) * (sigma ** 2)
-        dxy = cv2.Sobel(smoothed, cv2.CV_32F, 1, 1, ksize=3) * (sigma ** 2)
+        sm = cv2.GaussianBlur(g, (0, 0), sigma)
+        # druga pochodna z normalizacją skali (sigma^2), żeby skale były porównywalne
+        dxx = cv2.Sobel(sm, cv2.CV_32F, 2, 0, ksize=3) * sigma ** 2
+        dyy = cv2.Sobel(sm, cv2.CV_32F, 0, 2, ksize=3) * sigma ** 2
+        dxy = cv2.Sobel(sm, cv2.CV_32F, 1, 1, ksize=3) * sigma ** 2
 
-        trace = dxx + dyy
-        discriminant = np.sqrt(np.maximum((dxx - dyy) ** 2 + 4 * dxy ** 2, 0))
-        lambda1 = 0.5 * (trace - discriminant)
-        lambda2 = 0.5 * (trace + discriminant)
-        lambda1, lambda2 = np.minimum(lambda1, lambda2), np.maximum(lambda1, lambda2)
+        tmp = np.sqrt((dxx - dyy) ** 2 + 4 * dxy ** 2)
+        mu1 = 0.5 * (dxx + dyy + tmp)
+        mu2 = 0.5 * (dxx + dyy - tmp)
+        swap = np.abs(mu1) > np.abs(mu2)          # sortowanie po module
+        l1 = np.where(swap, mu2, mu1)
+        l2 = np.where(swap, mu1, mu2)
 
-        rb = (lambda1 / (np.abs(lambda2) + 1e-6)) ** 2
-        s = dxx ** 2 + 2 * dxy ** 2 + dyy ** 2
-        beta = 0.5
-        c = 15.0
-        vessel = np.exp(-rb / (2 * beta ** 2)) * (1 - np.exp(-s / (2 * c ** 2)))
-        vessel[(lambda2 >= 0)] = 0
-        response = np.maximum(response, vessel)
+        rb2 = (l1 / (l2 + 1e-10)) ** 2
+        s2 = l1 ** 2 + l2 ** 2
+        c = 0.5 * np.sqrt(s2[fov].max()) + 1e-10
+        v = np.exp(-rb2 / (2 * beta ** 2)) * (1 - np.exp(-s2 / (2 * c ** 2)))
+        v[l2 <= 0] = 0                              # tylko ciemne struktury
+        response = np.maximum(response, v)
+    response[~fov] = 0
+    return response / (response.max() + 1e-10)
 
-    return cv2.normalize(response, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+
+def line_kernels(length, n_angles=12):
+    """Jądra uśredniające wzdłuż odcinka danej długości w n_angles kierunkach (co 15 stopni)."""
+    ks = []
+    c = length // 2
+    for i in range(n_angles):
+        a = np.pi * i / n_angles
+        dx, dy = np.cos(a) * c, -np.sin(a) * c
+        k = np.zeros((length, length), np.float32)
+        cv2.line(k, (round(c - dx), round(c - dy)), (round(c + dx), round(c + dy)), 1.0, 1)
+        ks.append(k / k.sum())
+    return ks
+
+
+def line_detector(g, fov, window):
+    """Wieloskalowy detektor linii (Nguyen i in., 2013, Pattern Recognition 46).
+
+    Na odwróconym kanale zielonym (naczynia jasne): dla każdej długości odcinka L = 1, 3, ..., W
+    R_L = max po 12 kierunkach (średnia wzdłuż odcinka) - średnia w oknie W x W.
+    Każde R_L i sam odwrócony obraz są standaryzowane (średnia 0, odchylenie 1 w FOV)
+    i uśredniane - krótkie odcinki dają dokładne krawędzie, długie odporność na szum.
+    """
+    inv = 255.0 - g.astype(np.float32)
+    std = lambda x: (x - x[fov].mean()) / (x[fov].std() + 1e-10)
+    win_mean = cv2.blur(inv, (window, window))
+    acc = std(inv)
+    lengths = list(range(1, window + 1, 2))
+    for L in lengths:
+        if L == 1:
+            r = inv - win_mean
+        else:
+            r = np.max([cv2.filter2D(inv, -1, k) for k in line_kernels(L)], axis=0) - win_mean
+        acc += std(r)
+    acc /= len(lengths) + 1
+    acc[~fov] = acc[fov].min()
+    return acc
+
+
+def pad_outside_fov(img, fov, width):
+    """Iteracyjne „rozlanie” obrazu poza pole widzenia (Soares i in., 2006, IEEE TMI 25).
+
+    W każdym kroku piksele tuż za brzegiem dostają średnią znanych sąsiadów (okno 3x3),
+    warstwa po warstwie, aż do szerokości `width`; dalsze tło - średnia z FOV.
+    Dzięki temu brzeg FOV nie tworzy sztucznej krawędzi, którą filtry biorą za naczynie.
+    """
+    out = img.astype(np.float32).copy()
+    known = fov.astype(np.float32)
+    out[~fov] = 0
+    for _ in range(width):
+        s = cv2.blur(out * known, (3, 3))
+        c = cv2.blur(known, (3, 3))
+        new = (known == 0) & (c > 0)
+        if not new.any():
+            break
+        out[new] = s[new] / c[new]
+        known[new] = 1
+    out[known == 0] = img[fov].mean()
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def norm01(x, fov, p=99.5):
+    """Skalowanie do 0..1 względem percentyla wewnątrz FOV (odporne na pojedyncze jasne piksele)."""
+    x = x.astype(np.float32)
+    hi = np.percentile(x[fov], p) + 1e-10
+    return np.clip(x / hi, 0, 1)
 
 
 def segment_vessels(
@@ -135,39 +210,81 @@ def segment_vessels(
     kernel=None,
     min_obj=0.0003,
     clahe_clip=3.0,
-    threshold_factor=0.85,
+    threshold_factor=0.95,
     morph_scale=1.0,
-    use_vesselness=False,
+    vesselness=0.0,
+    opening=False,
+    method="combo",
+    line_window=0,
+    fov_pad=True,
+    line_max_width=1000,
 ):
-    """Zwraca (maska naczyń, maska FOV)."""
+    """Zwraca (maska naczyń, maska FOV).
+
+    Ustawienia pierwotnej wersji programu (sam black-hat):
+    method="blackhat", fov_pad=False, opening=True, threshold_factor=0.85.
+    """
     h, w = rgb.shape[:2]
     fov = get_fov(rgb)
 
-    # 1. kanał zielony; tło poza FOV zastąpione średnią (brak sztucznych krawędzi)
+    # 1. kanał zielony; tło poza FOV rozlane średnią sąsiadów (fov_pad) albo jedną średnią
     g = rgb[:, :, 1].copy()
-    g[~fov] = int(g[fov].mean()) if fov.any() else int(g.mean())
+    if fov_pad and fov.any():
+        # rozlanie obrazu na pas szerokości ~1/20 boku (więcej niż okna filtrów)
+        g = pad_outside_fov(g, fov, round(max(h, w) / 20))
+    else:
+        g[~fov] = int(g[fov].mean()) if fov.any() else int(g.mean())
 
     # 2. CLAHE + rozmycie Gaussa (redukcja szumu)
     g = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=(8, 8)).apply(g)
     g = cv2.GaussianBlur(g, (5, 5), 0)
 
-    # 3. black-hat: domknięcie(obraz) - obraz  -> ciemne naczynia stają się jasne
-    k = kernel or odd(max(h, w) / 40)
-    bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, ellipse(k))
-    bh = cv2.GaussianBlur(bh, (3, 3), 0)
+    # 3. detektor naczyń: black-hat, detektor linii albo ich średnia (combo)
+    if method in ("lines", "combo"):
+        # detektor linii; okno 15 px dla zdjęcia 565 px (jak w publikacji);
+        # line_max_width > 0: liczony na zmniejszonym obrazie (szybciej), odpowiedź powiększana z powrotem
+        if line_max_width and w > line_max_width:
+            s = line_max_width / w
+            size = (line_max_width, round(h * s))
+            gs = cv2.resize(g, size, interpolation=cv2.INTER_AREA)
+            fs = cv2.resize(fov.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+            win = line_window or odd(15 * max(size) / 565)
+            lr = cv2.resize(line_detector(gs, fs, win), (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            win = line_window or odd(15 * max(h, w) / 565)
+            lr = line_detector(g, fov, win)
+        lo, hi = np.percentile(lr[fov], [1, 99.5])
+        lines_u8 = (np.clip((lr - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
+    if method in ("blackhat", "combo"):
+        # black-hat: domknięcie(obraz) - obraz  -> ciemne naczynia stają się jasne
+        k = kernel or odd(max(h, w) / 40)
+        bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, ellipse(k))
+        bh = cv2.GaussianBlur(bh, (3, 3), 0)
+    if method == "lines":
+        bh = lines_u8
+    elif method == "combo":
+        # obie odpowiedzi w skali 0..1 (względem percentyla w FOV) i średnia
+        bh = (np.clip(0.5 * norm01(bh, fov) + 0.5 * lines_u8 / 255.0, 0, 1) * 255).astype(np.uint8)
 
-    if use_vesselness:
-        vesselness = frangi_vesselness(g)
-        bh = cv2.addWeighted(bh, 0.72, vesselness, 0.28, 0)
+    # 3a. (opcjonalnie) połączenie z filtrem Frangiego: vesselness = waga 0..1
+    if vesselness > 0:
+        # skale dobrane do zdjęcia ok. 700 px szerokości i przeskalowane do rzeczywistego rozmiaru
+        f = max(h, w) / 700
+        v = frangi_vesselness(g, fov, scales=tuple(max(0.7, s * f) for s in (1.0, 2.0, 3.0, 4.0)))
+        score = (1 - vesselness) * norm01(bh, fov) + vesselness * v
+        bh = (np.clip(score, 0, 1) * 255).astype(np.uint8)
 
     # 4. binaryzacja Otsu (próg liczony tylko z pikseli wewnątrz FOV)
     thr, _ = cv2.threshold(bh[fov].reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     adjusted_thr = thr * threshold_factor
     mask = (bh > adjusted_thr) & fov
 
-    # 5. czyszczenie: otwarcie + usunięcie małych obiektów + domknięcie
+    # 5. czyszczenie: (opcjonalnie) otwarcie - usuwa też naczynia o szerokości 1-2 px, dlatego
+    #    domyślnie wyłączone; usunięcie małych obiektów + domknięcie
     morph_k = odd(round(3 * morph_scale))
-    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, ellipse(morph_k))
+    mask = mask.astype(np.uint8)
+    if opening:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, ellipse(morph_k))
     n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     keep = np.zeros(n, dtype=bool)
     keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= max(10, min_obj * morph_scale * h * w)
@@ -191,16 +308,25 @@ def make_panel(rgb, gt, pred):
 
 
 # ------------------------------------------------------------------ CLI
-def cmd_segment(a):
-    mask, _ = segment_vessels(
-        read_rgb(a.input),
-        a.kernel,
-        a.min_obj,
-        a.clahe_clip,
-        a.threshold_factor,
-        a.morph_scale,
-        a.vesselness,
+def seg_params(a):
+    """Parametry segmentacji z linii poleceń (wspólne dla segment i evaluate)."""
+    return dict(
+        kernel=a.kernel,
+        min_obj=a.min_obj,
+        clahe_clip=a.clahe_clip,
+        threshold_factor=a.threshold_factor,
+        morph_scale=a.morph_scale,
+        vesselness=a.vesselness,
+        opening=a.opening,
+        method=a.method,
+        line_window=a.line_window,
+        fov_pad=a.fov_pad,
+        line_max_width=a.line_max_width,
     )
+
+
+def cmd_segment(a):
+    mask, _ = segment_vessels(read_rgb(a.input), **seg_params(a))
     Path(a.output).parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(mask.astype(np.uint8) * 255).save(a.output)
     print(f"Zapisano: {a.output} (naczynia: {mask.mean() * 100:.1f}% pikseli)")
@@ -225,15 +351,7 @@ def cmd_evaluate(a):
         if gt.shape != rgb.shape[:2]:
             gt = cv2.resize(gt.astype(np.uint8), (rgb.shape[1], rgb.shape[0]),
                             interpolation=cv2.INTER_NEAREST) > 0
-        pred, fov = segment_vessels(
-            rgb,
-            a.kernel,
-            a.min_obj,
-            a.clahe_clip,
-            a.threshold_factor,
-            a.morph_scale,
-            a.vesselness,
-        )
+        pred, fov = segment_vessels(rgb, **seg_params(a))
         ep, eg = (pred[fov], gt[fov]) if a.fov_only else (pred, gt)
         d, j = dice_score(ep, eg), iou_score(ep, eg)
         rows.append((im_p.name, gt_p.name, d, j))
@@ -266,9 +384,24 @@ def main():
         sp.add_argument("--kernel", type=int, help="rozmiar elementu black-hat (domyślnie ~1/40 boku obrazu)")
         sp.add_argument("--min_obj", type=float, default=0.0003, help="min. rozmiar obiektu (ułamek obrazu)")
         sp.add_argument("--clahe-clip", type=float, default=3.0, help="limit kontrastu CLAHE")
-        sp.add_argument("--threshold-factor", type=float, default=0.85, help="mnożnik progu Otsu; mniej niż 1.0 ujmuje więcej naczyń")
+        sp.add_argument("--threshold-factor", type=float, default=0.95, help="mnożnik progu Otsu; mniej niż 1.0 ujmuje więcej naczyń")
         sp.add_argument("--morph-scale", type=float, default=1.0, help="skalowanie operacji morfologicznych")
-        sp.add_argument("--vesselness", action="store_true", help="połącz black-hat z wieloskalową odpowiedzią Frangi")
+        sp.add_argument("--method", choices=["blackhat", "lines", "combo"], default="combo",
+                        help="detektor naczyń: blackhat (transformacja black-hat), lines (wieloskalowy "
+                             "detektor linii, Nguyen i in. 2013) albo combo (średnia obu; domyślnie)")
+        sp.add_argument("--line-window", type=int, default=0,
+                        help="okno detektora linii w px (domyślnie 15 px na każde 565 px boku obrazu)")
+        sp.add_argument("--line-max-width", type=int, default=1000,
+                        help="detektor linii liczony na obrazie zmniejszonym do tej szerokości "
+                             "(na pełnym HRF trwa ok. 1 min); 0 = pełna rozdzielczość")
+        sp.add_argument("--fov-pad", action=argparse.BooleanOptionalAction, default=True,
+                        help="tło poza polem widzenia wypełniane iteracyjnie średnią sąsiadów (Soares 2006); "
+                             "--no-fov-pad = jedna średnia (fałszywe naczynia na brzegu FOV)")
+        sp.add_argument("--opening", action=argparse.BooleanOptionalAction, default=False,
+                        help="otwarcie morfologiczne przed usunięciem małych obiektów (usuwa też cienkie naczynia)")
+        sp.add_argument("--vesselness", type=float, nargs="?", const=0.3, default=0.0,
+                        help="waga filtra Frangiego 0..1 dokładanego do odpowiedzi detektora "
+                             "(samo --vesselness = 0.3; 0 = wyłączony)")
 
     s = sub.add_parser("segment", help="segmentacja jednego zdjęcia")
     s.add_argument("--input", required=True)
