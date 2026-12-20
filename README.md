@@ -39,6 +39,46 @@ Wyniki: `results/results.csv` (per obraz + MEAN/STD), `results/masks/`, `results
 (oryginał | GT | predykcja | nakładka: zielony=TP, czerwony=FP, niebieski=FN).
 Opcja `--fov-only` liczy metryki tylko wewnątrz pola widzenia.
 
+Opcje segmentacji (dla `segment` i `evaluate`):
+
+| opcja | domyślnie | znaczenie |
+|---|---|---|
+| `--kernel N` | ok. 1/40 boku obrazu | rozmiar elementu strukturalnego black-hat (px) |
+| `--min_obj X` | 0.0003 | najmniejszy zostawiany obiekt jako ułamek powierzchni obrazu |
+| `--clahe-clip X` | 3.0 | limit kontrastu CLAHE |
+| `--threshold-factor X` | 0.85 | mnożnik progu Otsu; < 1 łapie więcej (też cienkich) naczyń |
+| `--morph-scale X` | 1.0 | skala otwarcia/domknięcia i progu małych obiektów |
+| `--vesselness [W]` | 0 (wył.) | waga filtra Frangiego 0..1 łączonego z black-hat; samo `--vesselness` = 0.3 |
+| `--hyst-low X` | 0 (wył.) | próg dolny histerezy jako ułamek progu (np. 0.8) |
+| `--no-open` | wył. | bez otwarcia morfologicznego (zostawia naczynia szerokości 1–2 px) |
+| `--work-width N` | 0 (wył.) | szersze zdjęcia są zmniejszane do N px przed segmentacją |
+
+Opcje tylko dla `evaluate`:
+
+| opcja | domyślnie | znaczenie |
+|---|---|---|
+| `--out DIR` | `results` | folder wyników |
+| `--limit N` | 0 (wszystkie) | tylko pierwsze N par |
+| `--min-samples N` | 50 | ostrzeżenie, gdy par jest mniej |
+| `--save-panels N` | 10 | ile pierwszych par dostaje panel podglądu |
+| `--fov-only` | wył. | metryki tylko wewnątrz FOV (FOV jest erodowane, więc pomija też część naczyń GT przy brzegu – wynik wychodzi nieco wyższy) |
+
+Porównanie wielu wariantów naraz: `python eksperymenty.py` (opis w nagłówku skryptu; wyniki w `eksperymenty/`).
+
+### Skąd są foldery z wynikami
+`results/` – ustawienia z pierwszej wersji programu:
+```
+python main.py evaluate --images retina-collected-dataset/retinal_images --gt retina-collected-dataset/masked_images --out results --clahe-clip 2.0 --threshold-factor 1.0
+```
+`results-improved/` – obecne ustawienia domyślne:
+```
+python main.py evaluate --images retina-collected-dataset/retinal_images --gt retina-collected-dataset/masked_images --out results-improved
+```
+`results-vesselness/` – komenda z sekcji „Regulacja jakości” niżej.
+
+`results/` i `results-vesselness/` liczono jeszcze na błędnych zdjęciach HRF `dr` (zob. „Poprawka danych”),
+a `results-vesselness/` także starą wersją filtra Frangiego – ponowne uruchomienie tych komend da teraz inne wyniki.
+
 ## Algorytm (klasyczne przekształcenia obrazów)
 1. Kanał zielony (największy kontrast naczyń).
 2. Maska pola widzenia (progowanie, największy obiekt, erozja brzegu).
@@ -60,7 +100,8 @@ Domyślne ustawienia zostały zaktualizowane dla większej czułości:
 - `--morph-scale 1.0`
 
 Mniej restrykcyjny próg (wartość poniżej `1.0`) zwykle zmniejsza liczbę pominiętych, cienkich naczyń.
-Dodatkową wykrywacz wieloskalową można włączyć opcją `--vesselness`:
+Dodatkową wykrywacz wieloskalową można włączyć opcją `--vesselness` (filtr Frangiego; od poprawki działa
+na ciemnych naczyniach, a liczba po opcji to waga, np. `--vesselness 0.5`):
 
 ```
 python main.py evaluate --images retina-collected-dataset/retinal_images --gt retina-collected-dataset/masked_images --out results-vesselness --vesselness --fov-only
