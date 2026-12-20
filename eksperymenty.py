@@ -37,12 +37,17 @@ OUT = Path("eksperymenty")
 VARIANTS = [
     ("bazowy", {}),
     ("bazowy + fov-pad", dict(fov_pad=True)),
-    # detektor linii przy szerokości roboczej 1000 px; w rundzie 3 fałszywy pierścień na brzegu FOV
-    ("linie, szer. 1000, próg 0.85", dict(method="lines", work_width=1000)),
-    ("linie, szer. 1000, próg 0.85 + fov-pad", dict(method="lines", work_width=1000, fov_pad=True)),
-    ("linie, szer. 1000, próg 1.0", dict(method="lines", work_width=1000, threshold_factor=1.0)),
+    ("bazowy + fov-pad + frangi 0.3", dict(fov_pad=True, vesselness=0.3)),
     ("linie, szer. 1000, próg 1.0 + fov-pad",
      dict(method="lines", work_width=1000, threshold_factor=1.0, fov_pad=True)),
+    ("linie, szer. 1000, próg 1.0 + fov-pad + frangi 0.3",
+     dict(method="lines", work_width=1000, threshold_factor=1.0, fov_pad=True, vesselness=0.3)),
+    # combo = średnia black-hat (pełna rozdzielczość) i detektora linii (liczonego przy 1000 px)
+    ("combo, próg 0.85 + fov-pad", dict(method="combo", line_max_width=1000, fov_pad=True)),
+    ("combo, próg 1.0 + fov-pad",
+     dict(method="combo", line_max_width=1000, threshold_factor=1.0, fov_pad=True)),
+    ("combo, próg 1.15 + fov-pad",
+     dict(method="combo", line_max_width=1000, threshold_factor=1.15, fov_pad=True)),
 ]
 
 # obrazy do podglądu - po jednym z każdej bazy
