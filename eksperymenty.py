@@ -37,7 +37,12 @@ OUT = Path("eksperymenty")
 VARIANTS = [
     ("bazowy", {}),
     ("frangi 0.3", dict(vesselness=0.3)),
-    ("detektor linii", dict(method="lines")),
+    # detektor linii przy szerokości roboczej 1000 px (w pełnej rozdzielczości ok. 57 s na zdjęcie HRF,
+    # zob. szybki_test.md) i kilka progów (domyślny był za niski dla CHASE/STARE)
+    ("linie, szer. 1000, próg 0.85", dict(method="lines", work_width=1000)),
+    ("linie, szer. 1000, próg 1.0", dict(method="lines", work_width=1000, threshold_factor=1.0)),
+    ("linie, szer. 1000, próg 1.15", dict(method="lines", work_width=1000, threshold_factor=1.15)),
+    ("linie, szer. 1000, próg 1.3", dict(method="lines", work_width=1000, threshold_factor=1.3)),
 ]
 
 # obrazy do podglądu - po jednym z każdej bazy
