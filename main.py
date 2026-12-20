@@ -174,6 +174,28 @@ def line_detector(g, fov, window):
     return acc
 
 
+def pad_outside_fov(img, fov, width):
+    """Iteracyjne „rozlanie” obrazu poza pole widzenia (Soares i in., 2006, IEEE TMI 25).
+
+    W każdym kroku piksele tuż za brzegiem dostają średnią znanych sąsiadów (okno 3x3),
+    warstwa po warstwie, aż do szerokości `width`; dalsze tło - średnia z FOV.
+    Dzięki temu brzeg FOV nie tworzy sztucznej krawędzi, którą filtry biorą za naczynie.
+    """
+    out = img.astype(np.float32).copy()
+    known = fov.astype(np.float32)
+    out[~fov] = 0
+    for _ in range(width):
+        s = cv2.blur(out * known, (3, 3))
+        c = cv2.blur(known, (3, 3))
+        new = (known == 0) & (c > 0)
+        if not new.any():
+            break
+        out[new] = s[new] / c[new]
+        known[new] = 1
+    out[known == 0] = img[fov].mean()
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def norm01(x, fov, p=99.5):
     """Skalowanie do 0..1 względem percentyla wewnątrz FOV (odporne na pojedyncze jasne piksele)."""
     x = x.astype(np.float32)
@@ -219,13 +241,18 @@ def _segment(
     no_open=False,
     method="blackhat",
     line_window=0,
+    fov_pad=False,
 ):
     h, w = rgb.shape[:2]
     fov = get_fov(rgb)
 
     # 1. kanał zielony; tło poza FOV zastąpione średnią (brak sztucznych krawędzi)
     g = rgb[:, :, 1].copy()
-    g[~fov] = int(g[fov].mean()) if fov.any() else int(g.mean())
+    if fov_pad and fov.any():
+        # rozlanie obrazu na pas szerokości ~1/20 boku (więcej niż okna filtrów)
+        g = pad_outside_fov(g, fov, round(max(h, w) / 20))
+    else:
+        g[~fov] = int(g[fov].mean()) if fov.any() else int(g.mean())
 
     # 2. CLAHE + rozmycie Gaussa (redukcja szumu)
     g = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=(8, 8)).apply(g)
@@ -303,6 +330,7 @@ def seg_params(a):
         work_width=a.work_width,
         method=a.method,
         line_window=a.line_window,
+        fov_pad=a.fov_pad,
     )
 
 
@@ -378,6 +406,9 @@ def main():
                              "(wieloskalowy detektor linii, Nguyen i in. 2013)")
         sp.add_argument("--line-window", type=int, default=0,
                         help="okno detektora linii w px (domyślnie 15 px na każde 565 px boku obrazu)")
+        sp.add_argument("--fov-pad", action="store_true",
+                        help="tło poza polem widzenia wypełniane iteracyjnie średnią sąsiadów (Soares 2006) "
+                             "zamiast jedną średnią - usuwa fałszywe naczynia na brzegu FOV")
         sp.add_argument("--work-width", type=int, default=0,
                         help="szerokość robocza: szersze zdjęcia są zmniejszane przed segmentacją (np. 1000); 0 = bez zmian")
 
