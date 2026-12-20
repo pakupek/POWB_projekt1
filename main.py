@@ -242,6 +242,7 @@ def _segment(
     method="blackhat",
     line_window=0,
     fov_pad=False,
+    line_max_width=0,
 ):
     h, w = rgb.shape[:2]
     fov = get_fov(rgb)
@@ -258,17 +259,32 @@ def _segment(
     g = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=(8, 8)).apply(g)
     g = cv2.GaussianBlur(g, (5, 5), 0)
 
-    # 3. black-hat: domknięcie(obraz) - obraz  -> ciemne naczynia stają się jasne
-    if method == "lines":
-        # 3'. detektor linii zamiast black-hat; okno 15 px dla zdjęcia 565 px (jak w publikacji)
-        win = line_window or odd(15 * max(h, w) / 565)
-        lr = line_detector(g, fov, win)
+    # 3. detektor naczyń: black-hat, detektor linii albo ich średnia (combo)
+    if method in ("lines", "combo"):
+        # detektor linii; okno 15 px dla zdjęcia 565 px (jak w publikacji);
+        # line_max_width > 0: liczony na zmniejszonym obrazie (szybciej), odpowiedź powiększana z powrotem
+        if line_max_width and w > line_max_width:
+            s = line_max_width / w
+            size = (line_max_width, round(h * s))
+            gs = cv2.resize(g, size, interpolation=cv2.INTER_AREA)
+            fs = cv2.resize(fov.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+            win = line_window or odd(15 * max(size) / 565)
+            lr = cv2.resize(line_detector(gs, fs, win), (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            win = line_window or odd(15 * max(h, w) / 565)
+            lr = line_detector(g, fov, win)
         lo, hi = np.percentile(lr[fov], [1, 99.5])
-        bh = (np.clip((lr - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
-    else:
+        lines_u8 = (np.clip((lr - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
+    if method in ("blackhat", "combo"):
+        # black-hat: domknięcie(obraz) - obraz  -> ciemne naczynia stają się jasne
         k = kernel or odd(max(h, w) / 40)
         bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, ellipse(k))
         bh = cv2.GaussianBlur(bh, (3, 3), 0)
+    if method == "lines":
+        bh = lines_u8
+    elif method == "combo":
+        # obie odpowiedzi w skali 0..1 (względem percentyla w FOV) i średnia
+        bh = (np.clip(0.5 * norm01(bh, fov) + 0.5 * lines_u8 / 255.0, 0, 1) * 255).astype(np.uint8)
 
     # 3a. (opcjonalnie) połączenie z filtrem Frangiego: vesselness = waga 0..1
     if vesselness > 0:
@@ -331,6 +347,7 @@ def seg_params(a):
         method=a.method,
         line_window=a.line_window,
         fov_pad=a.fov_pad,
+        line_max_width=a.line_max_width,
     )
 
 
@@ -401,9 +418,12 @@ def main():
                         help="próg dolny histerezy jako ułamek progu (np. 0.6); 0 = bez histerezy")
         sp.add_argument("--no-open", action="store_true",
                         help="bez otwarcia morfologicznego (zachowuje naczynia szerokości 1-2 px)")
-        sp.add_argument("--method", choices=["blackhat", "lines"], default="blackhat",
-                        help="detektor naczyń: blackhat (transformacja black-hat) albo lines "
-                             "(wieloskalowy detektor linii, Nguyen i in. 2013)")
+        sp.add_argument("--method", choices=["blackhat", "lines", "combo"], default="blackhat",
+                        help="detektor naczyń: blackhat (transformacja black-hat), lines "
+                             "(wieloskalowy detektor linii, Nguyen i in. 2013) albo combo (średnia obu)")
+        sp.add_argument("--line-max-width", type=int, default=0,
+                        help="detektor linii liczony na obrazie zmniejszonym do tej szerokości "
+                             "(np. 1000; na pełnym HRF trwa ok. 1 min); 0 = pełna rozdzielczość")
         sp.add_argument("--line-window", type=int, default=0,
                         help="okno detektora linii w px (domyślnie 15 px na każde 565 px boku obrazu)")
         sp.add_argument("--fov-pad", action="store_true",
