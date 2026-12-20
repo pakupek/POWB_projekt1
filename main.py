@@ -199,7 +199,9 @@ def _segment(
 
     # 3a. (opcjonalnie) połączenie z filtrem Frangiego: vesselness = waga 0..1
     if vesselness > 0:
-        v = frangi_vesselness(g, fov)
+        # skale dobrane do zdjęcia ok. 700 px szerokości i przeskalowane do rzeczywistego rozmiaru
+        f = max(h, w) / 700
+        v = frangi_vesselness(g, fov, scales=tuple(max(0.7, s * f) for s in (1.0, 2.0, 3.0, 4.0)))
         score = (1 - vesselness) * norm01(bh, fov) + vesselness * v
         bh = (np.clip(score, 0, 1) * 255).astype(np.uint8)
 
