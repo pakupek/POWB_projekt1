@@ -102,44 +102,85 @@ def get_fov(rgb):
     return filled.astype(bool)
 
 
-def frangi_vesselness(gray, scales=(1.0, 1.5, 2.5, 4.0)):
-    """Przybliżenie odpowiedzi Frangi dla ciemnych, tubularnych naczyń."""
-    gray = cv2.normalize(gray, None, 0, 1, cv2.NORM_MINMAX, cv2.CV_32F)
-    response = np.zeros_like(gray)
+def frangi_vesselness(gray, fov, scales=(1.0, 2.0, 3.0, 4.0), beta=0.5):
+    """Filtr Frangiego dla CIEMNYCH naczyń na jasnym tle (wieloskalowa analiza hesjanu).
 
+    Wartości własne hesjanu: |l1| <= |l2|. Przekrój ciemnego naczynia ma l2 > 0
+    (jasne tło po obu stronach), a wzdłuż naczynia l1 ~ 0.
+    Rb = l1/l2 (kształt: linia vs plama), S = sqrt(l1^2 + l2^2) (siła struktury),
+    c = połowa maksymalnego S w danej skali (jak w pracy Frangi i in., 1998).
+    Zwraca odpowiedź w zakresie 0..1 (0 poza FOV).
+    """
+    g = gray.astype(np.float32) / 255.0
+    response = np.zeros_like(g)
     for sigma in scales:
-        smoothed = cv2.GaussianBlur(gray, (0, 0), sigma)
-        dxx = cv2.Sobel(smoothed, cv2.CV_32F, 2, 0, ksize=3) * (sigma ** 2)
-        dyy = cv2.Sobel(smoothed, cv2.CV_32F, 0, 2, ksize=3) * (sigma ** 2)
-        dxy = cv2.Sobel(smoothed, cv2.CV_32F, 1, 1, ksize=3) * (sigma ** 2)
+        sm = cv2.GaussianBlur(g, (0, 0), sigma)
+        # druga pochodna z normalizacją skali (sigma^2), żeby skale były porównywalne
+        dxx = cv2.Sobel(sm, cv2.CV_32F, 2, 0, ksize=3) * sigma ** 2
+        dyy = cv2.Sobel(sm, cv2.CV_32F, 0, 2, ksize=3) * sigma ** 2
+        dxy = cv2.Sobel(sm, cv2.CV_32F, 1, 1, ksize=3) * sigma ** 2
 
-        trace = dxx + dyy
-        discriminant = np.sqrt(np.maximum((dxx - dyy) ** 2 + 4 * dxy ** 2, 0))
-        lambda1 = 0.5 * (trace - discriminant)
-        lambda2 = 0.5 * (trace + discriminant)
-        lambda1, lambda2 = np.minimum(lambda1, lambda2), np.maximum(lambda1, lambda2)
+        tmp = np.sqrt((dxx - dyy) ** 2 + 4 * dxy ** 2)
+        mu1 = 0.5 * (dxx + dyy + tmp)
+        mu2 = 0.5 * (dxx + dyy - tmp)
+        swap = np.abs(mu1) > np.abs(mu2)          # sortowanie po module
+        l1 = np.where(swap, mu2, mu1)
+        l2 = np.where(swap, mu1, mu2)
 
-        rb = (lambda1 / (np.abs(lambda2) + 1e-6)) ** 2
-        s = dxx ** 2 + 2 * dxy ** 2 + dyy ** 2
-        beta = 0.5
-        c = 15.0
-        vessel = np.exp(-rb / (2 * beta ** 2)) * (1 - np.exp(-s / (2 * c ** 2)))
-        vessel[(lambda2 >= 0)] = 0
-        response = np.maximum(response, vessel)
+        rb2 = (l1 / (l2 + 1e-10)) ** 2
+        s2 = l1 ** 2 + l2 ** 2
+        c = 0.5 * np.sqrt(s2[fov].max()) + 1e-10
+        v = np.exp(-rb2 / (2 * beta ** 2)) * (1 - np.exp(-s2 / (2 * c ** 2)))
+        v[l2 <= 0] = 0                              # tylko ciemne struktury
+        response = np.maximum(response, v)
+    response[~fov] = 0
+    return response / (response.max() + 1e-10)
 
-    return cv2.normalize(response, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+
+def norm01(x, fov, p=99.5):
+    """Skalowanie do 0..1 względem percentyla wewnątrz FOV (odporne na pojedyncze jasne piksele)."""
+    x = x.astype(np.float32)
+    hi = np.percentile(x[fov], p) + 1e-10
+    return np.clip(x / hi, 0, 1)
 
 
-def segment_vessels(
+def hysteresis(strong, weak):
+    """Zostawia słabe piksele tylko wtedy, gdy ich spójny obszar zawiera choć jeden silny piksel."""
+    n, lab = cv2.connectedComponents(weak.astype(np.uint8), connectivity=8)
+    keep = np.zeros(n, dtype=bool)
+    keep[np.unique(lab[strong & weak])] = True
+    keep[0] = False
+    return keep[lab]
+
+
+def segment_vessels(rgb, work_width=0, **kw):
+    """Zwraca (maska naczyń, maska FOV) w rozdzielczości wejściowej.
+
+    work_width > 0: obraz szerszy niż work_width jest najpierw zmniejszany do tej szerokości
+    (te same parametry filtrów działają wtedy podobnie dla zdjęć 565 px i 3504 px),
+    a wynikowa maska jest powiększana z powrotem.
+    """
+    h, w = rgb.shape[:2]
+    if not work_width or w <= work_width:
+        return _segment(rgb, **kw)
+    s = work_width / w
+    small = cv2.resize(rgb, (work_width, round(h * s)), interpolation=cv2.INTER_AREA)
+    mask, fov = _segment(small, **kw)
+    up = lambda m: cv2.resize(m.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR) > 0.5
+    return up(mask) & up(fov), up(fov)
+
+
+def _segment(
     rgb,
     kernel=None,
     min_obj=0.0003,
     clahe_clip=3.0,
     threshold_factor=0.85,
     morph_scale=1.0,
-    use_vesselness=False,
+    vesselness=0.0,
+    hyst_low=0.0,
+    no_open=False,
 ):
-    """Zwraca (maska naczyń, maska FOV)."""
     h, w = rgb.shape[:2]
     fov = get_fov(rgb)
 
@@ -156,18 +197,27 @@ def segment_vessels(
     bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, ellipse(k))
     bh = cv2.GaussianBlur(bh, (3, 3), 0)
 
-    if use_vesselness:
-        vesselness = frangi_vesselness(g)
-        bh = cv2.addWeighted(bh, 0.72, vesselness, 0.28, 0)
+    # 3a. (opcjonalnie) połączenie z filtrem Frangiego: vesselness = waga 0..1
+    if vesselness > 0:
+        v = frangi_vesselness(g, fov)
+        score = (1 - vesselness) * norm01(bh, fov) + vesselness * v
+        bh = (np.clip(score, 0, 1) * 255).astype(np.uint8)
 
     # 4. binaryzacja Otsu (próg liczony tylko z pikseli wewnątrz FOV)
     thr, _ = cv2.threshold(bh[fov].reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     adjusted_thr = thr * threshold_factor
     mask = (bh > adjusted_thr) & fov
+    # 4a. (opcjonalnie) histereza: słabsze piksele (> hyst_low * próg) zostają,
+    #     jeśli łączą się z pewnymi pikselami naczyń - ratuje cienkie końcówki naczyń
+    if hyst_low > 0:
+        mask = hysteresis(mask, (bh > adjusted_thr * hyst_low) & fov)
 
-    # 5. czyszczenie: otwarcie + usunięcie małych obiektów + domknięcie
+    # 5. czyszczenie: otwarcie (opcjonalne - usuwa też naczynia o szerokości 1-2 px)
+    #    + usunięcie małych obiektów + domknięcie
     morph_k = odd(round(3 * morph_scale))
-    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, ellipse(morph_k))
+    mask = mask.astype(np.uint8)
+    if not no_open:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, ellipse(morph_k))
     n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     keep = np.zeros(n, dtype=bool)
     keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= max(10, min_obj * morph_scale * h * w)
@@ -191,16 +241,23 @@ def make_panel(rgb, gt, pred):
 
 
 # ------------------------------------------------------------------ CLI
-def cmd_segment(a):
-    mask, _ = segment_vessels(
-        read_rgb(a.input),
-        a.kernel,
-        a.min_obj,
-        a.clahe_clip,
-        a.threshold_factor,
-        a.morph_scale,
-        a.vesselness,
+def seg_params(a):
+    """Parametry segmentacji z linii poleceń (wspólne dla segment i evaluate)."""
+    return dict(
+        kernel=a.kernel,
+        min_obj=a.min_obj,
+        clahe_clip=a.clahe_clip,
+        threshold_factor=a.threshold_factor,
+        morph_scale=a.morph_scale,
+        vesselness=a.vesselness,
+        hyst_low=a.hyst_low,
+        no_open=a.no_open,
+        work_width=a.work_width,
     )
+
+
+def cmd_segment(a):
+    mask, _ = segment_vessels(read_rgb(a.input), **seg_params(a))
     Path(a.output).parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(mask.astype(np.uint8) * 255).save(a.output)
     print(f"Zapisano: {a.output} (naczynia: {mask.mean() * 100:.1f}% pikseli)")
@@ -225,15 +282,7 @@ def cmd_evaluate(a):
         if gt.shape != rgb.shape[:2]:
             gt = cv2.resize(gt.astype(np.uint8), (rgb.shape[1], rgb.shape[0]),
                             interpolation=cv2.INTER_NEAREST) > 0
-        pred, fov = segment_vessels(
-            rgb,
-            a.kernel,
-            a.min_obj,
-            a.clahe_clip,
-            a.threshold_factor,
-            a.morph_scale,
-            a.vesselness,
-        )
+        pred, fov = segment_vessels(rgb, **seg_params(a))
         ep, eg = (pred[fov], gt[fov]) if a.fov_only else (pred, gt)
         d, j = dice_score(ep, eg), iou_score(ep, eg)
         rows.append((im_p.name, gt_p.name, d, j))
@@ -268,7 +317,14 @@ def main():
         sp.add_argument("--clahe-clip", type=float, default=3.0, help="limit kontrastu CLAHE")
         sp.add_argument("--threshold-factor", type=float, default=0.85, help="mnożnik progu Otsu; mniej niż 1.0 ujmuje więcej naczyń")
         sp.add_argument("--morph-scale", type=float, default=1.0, help="skalowanie operacji morfologicznych")
-        sp.add_argument("--vesselness", action="store_true", help="połącz black-hat z wieloskalową odpowiedzią Frangi")
+        sp.add_argument("--vesselness", type=float, nargs="?", const=0.3, default=0.0,
+                        help="waga filtra Frangiego 0..1 łączonego z black-hat (samo --vesselness = 0.3; 0 = wyłączony)")
+        sp.add_argument("--hyst-low", type=float, default=0.0,
+                        help="próg dolny histerezy jako ułamek progu (np. 0.6); 0 = bez histerezy")
+        sp.add_argument("--no-open", action="store_true",
+                        help="bez otwarcia morfologicznego (zachowuje naczynia szerokości 1-2 px)")
+        sp.add_argument("--work-width", type=int, default=0,
+                        help="szerokość robocza: szersze zdjęcia są zmniejszane przed segmentacją (np. 1000); 0 = bez zmian")
 
     s = sub.add_parser("segment", help="segmentacja jednego zdjęcia")
     s.add_argument("--input", required=True)
