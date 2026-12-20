@@ -21,6 +21,12 @@ pip install -r requirements.txt
 
 ## Dane
 Zbiór z Kaggle: https://www.kaggle.com/datasets/samriddhabasu464/retina-image-dataset
+
+Poprawka danych: w zbiorze z Kaggle zdjęcia HRF `01_dr.jpg`–`15_dr.jpg` są kopiami zdjęć `NN_g.jpg`
+(`01_dr` – kopią `01_h`), więc maski `NN_dr` nie pasowały do zdjęć (Dice ok. 0,07; odbicie ani obrót nie pomagały –
+maski pochodzą od innego oka). Podmieniliśmy je na oryginały z bazy HRF
+(https://www5.cs.fau.de/research/data/fundus-images/, plik `diabetic_retinopathy.zip`); maski zostały bez zmian.
+Po poprawce (domyślne parametry, 181 par): średnie Dice 0,604 → 0,637, IoU 0,450 → 0,471.
 Wskaż foldery ze zdjęciami i maskami ground truth. Pliki są parowane po nazwie (bez rozszerzenia)
 lub po pierwszej liczbie w nazwie (np. `21_training.tif` <-> `21_manual1.gif`).
 
