@@ -243,6 +243,7 @@ def _segment(
     line_window=0,
     fov_pad=False,
     line_max_width=0,
+    combo_lines=0.5,
 ):
     h, w = rgb.shape[:2]
     fov = get_fov(rgb)
@@ -283,8 +284,10 @@ def _segment(
     if method == "lines":
         bh = lines_u8
     elif method == "combo":
-        # obie odpowiedzi w skali 0..1 (względem percentyla w FOV) i średnia
-        bh = (np.clip(0.5 * norm01(bh, fov) + 0.5 * lines_u8 / 255.0, 0, 1) * 255).astype(np.uint8)
+        # obie odpowiedzi w skali 0..1 (względem percentyla w FOV) i średnia ważona;
+        # combo_lines = udział detektora linii (0.5 = po równo)
+        bh = (np.clip((1 - combo_lines) * norm01(bh, fov) + combo_lines * lines_u8 / 255.0, 0, 1)
+              * 255).astype(np.uint8)
 
     # 3a. (opcjonalnie) połączenie z filtrem Frangiego: vesselness = waga 0..1
     if vesselness > 0:
@@ -348,6 +351,7 @@ def seg_params(a):
         line_window=a.line_window,
         fov_pad=a.fov_pad,
         line_max_width=a.line_max_width,
+        combo_lines=a.combo_lines,
     )
 
 
@@ -421,6 +425,8 @@ def main():
         sp.add_argument("--method", choices=["blackhat", "lines", "combo"], default="blackhat",
                         help="detektor naczyń: blackhat (transformacja black-hat), lines "
                              "(wieloskalowy detektor linii, Nguyen i in. 2013) albo combo (średnia obu)")
+        sp.add_argument("--combo-lines", type=float, default=0.5,
+                        help="dla --method combo: udział detektora linii 0..1 (reszta to black-hat); 0.5 = po równo")
         sp.add_argument("--line-max-width", type=int, default=0,
                         help="detektor linii liczony na obrazie zmniejszonym do tej szerokości "
                              "(np. 1000; na pełnym HRF trwa ok. 1 min); 0 = pełna rozdzielczość")
