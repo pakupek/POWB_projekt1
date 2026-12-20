@@ -44,21 +44,16 @@ CACHE = Path(".cache-eksperymenty") / hashlib.sha1(Path("main.py").read_bytes())
 # (nazwa, parametry segment_vessels) - pierwszy wariant to ustawienia domyślne main.py
 VARIANTS = [
     ("bazowy", {}),
-    ("bazowy + fov-pad", dict(fov_pad=True)),
-    ("bazowy + fov-pad + frangi 0.3", dict(fov_pad=True, vesselness=0.3)),
-    ("linie, szer. 1000, próg 1.0 + fov-pad",
-     dict(method="lines", work_width=1000, threshold_factor=1.0, fov_pad=True)),
-    ("linie, szer. 1000, próg 1.0 + fov-pad + frangi 0.3",
-     dict(method="lines", work_width=1000, threshold_factor=1.0, fov_pad=True, vesselness=0.3)),
-    # combo = średnia black-hat (pełna rozdzielczość) i detektora linii (liczonego przy 1000 px)
-    # po szybkim teście: dodany niższy próg 0.75 i combo + frangi, usunięty próg 1.15
-    ("combo, próg 0.75 + fov-pad",
-     dict(method="combo", line_max_width=1000, threshold_factor=0.75, fov_pad=True)),
-    ("combo, próg 0.85 + fov-pad", dict(method="combo", line_max_width=1000, fov_pad=True)),
-    ("combo, próg 0.85 + fov-pad + frangi 0.3",
-     dict(method="combo", line_max_width=1000, fov_pad=True, vesselness=0.3)),
-    ("combo, próg 1.0 + fov-pad",
-     dict(method="combo", line_max_width=1000, threshold_factor=1.0, fov_pad=True)),
+    # runda 6: siatka - próg x udział detektora linii w combo (wszystko z fov-pad, linie liczone przy 1000 px)
+] + [
+    (f"combo {int(cl * 100)}% linii, próg {t} + fov-pad",
+     dict(method="combo", line_max_width=1000, fov_pad=True, threshold_factor=t, combo_lines=cl))
+    for t in (0.95, 1.0, 1.1) for cl in (0.3, 0.5, 0.7)
+] + [
+    ("combo 50% linii, próg 1.0 + fov-pad + frangi 0.3",
+     dict(method="combo", line_max_width=1000, fov_pad=True, threshold_factor=1.0, vesselness=0.3)),
+    ("combo 50% linii, próg 1.0 + fov-pad + bez otw.",
+     dict(method="combo", line_max_width=1000, fov_pad=True, threshold_factor=1.0, no_open=True)),
 ]
 
 # obrazy do podglądu - po jednym z każdej bazy
