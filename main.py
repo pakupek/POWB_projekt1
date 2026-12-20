@@ -137,6 +137,43 @@ def frangi_vesselness(gray, fov, scales=(1.0, 2.0, 3.0, 4.0), beta=0.5):
     return response / (response.max() + 1e-10)
 
 
+def line_kernels(length, n_angles=12):
+    """Jądra uśredniające wzdłuż odcinka danej długości w n_angles kierunkach (co 15 stopni)."""
+    ks = []
+    c = length // 2
+    for i in range(n_angles):
+        a = np.pi * i / n_angles
+        dx, dy = np.cos(a) * c, -np.sin(a) * c
+        k = np.zeros((length, length), np.float32)
+        cv2.line(k, (round(c - dx), round(c - dy)), (round(c + dx), round(c + dy)), 1.0, 1)
+        ks.append(k / k.sum())
+    return ks
+
+
+def line_detector(g, fov, window):
+    """Wieloskalowy detektor linii (Nguyen i in., 2013, Pattern Recognition 46).
+
+    Na odwróconym kanale zielonym (naczynia jasne): dla każdej długości odcinka L = 1, 3, ..., W
+    R_L = max po 12 kierunkach (średnia wzdłuż odcinka) - średnia w oknie W x W.
+    Każde R_L i sam odwrócony obraz są standaryzowane (średnia 0, odchylenie 1 w FOV)
+    i uśredniane - krótkie odcinki dają dokładne krawędzie, długie odporność na szum.
+    """
+    inv = 255.0 - g.astype(np.float32)
+    std = lambda x: (x - x[fov].mean()) / (x[fov].std() + 1e-10)
+    win_mean = cv2.blur(inv, (window, window))
+    acc = std(inv)
+    lengths = list(range(1, window + 1, 2))
+    for L in lengths:
+        if L == 1:
+            r = inv - win_mean
+        else:
+            r = np.max([cv2.filter2D(inv, -1, k) for k in line_kernels(L)], axis=0) - win_mean
+        acc += std(r)
+    acc /= len(lengths) + 1
+    acc[~fov] = acc[fov].min()
+    return acc
+
+
 def norm01(x, fov, p=99.5):
     """Skalowanie do 0..1 względem percentyla wewnątrz FOV (odporne na pojedyncze jasne piksele)."""
     x = x.astype(np.float32)
@@ -180,6 +217,8 @@ def _segment(
     vesselness=0.0,
     hyst_low=0.0,
     no_open=False,
+    method="blackhat",
+    line_window=0,
 ):
     h, w = rgb.shape[:2]
     fov = get_fov(rgb)
@@ -193,9 +232,16 @@ def _segment(
     g = cv2.GaussianBlur(g, (5, 5), 0)
 
     # 3. black-hat: domknięcie(obraz) - obraz  -> ciemne naczynia stają się jasne
-    k = kernel or odd(max(h, w) / 40)
-    bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, ellipse(k))
-    bh = cv2.GaussianBlur(bh, (3, 3), 0)
+    if method == "lines":
+        # 3'. detektor linii zamiast black-hat; okno 15 px dla zdjęcia 565 px (jak w publikacji)
+        win = line_window or odd(15 * max(h, w) / 565)
+        lr = line_detector(g, fov, win)
+        lo, hi = np.percentile(lr[fov], [1, 99.5])
+        bh = (np.clip((lr - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
+    else:
+        k = kernel or odd(max(h, w) / 40)
+        bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, ellipse(k))
+        bh = cv2.GaussianBlur(bh, (3, 3), 0)
 
     # 3a. (opcjonalnie) połączenie z filtrem Frangiego: vesselness = waga 0..1
     if vesselness > 0:
@@ -255,6 +301,8 @@ def seg_params(a):
         hyst_low=a.hyst_low,
         no_open=a.no_open,
         work_width=a.work_width,
+        method=a.method,
+        line_window=a.line_window,
     )
 
 
@@ -325,6 +373,11 @@ def main():
                         help="próg dolny histerezy jako ułamek progu (np. 0.6); 0 = bez histerezy")
         sp.add_argument("--no-open", action="store_true",
                         help="bez otwarcia morfologicznego (zachowuje naczynia szerokości 1-2 px)")
+        sp.add_argument("--method", choices=["blackhat", "lines"], default="blackhat",
+                        help="detektor naczyń: blackhat (transformacja black-hat) albo lines "
+                             "(wieloskalowy detektor linii, Nguyen i in. 2013)")
+        sp.add_argument("--line-window", type=int, default=0,
+                        help="okno detektora linii w px (domyślnie 15 px na każde 565 px boku obrazu)")
         sp.add_argument("--work-width", type=int, default=0,
                         help="szerokość robocza: szersze zdjęcia są zmniejszane przed segmentacją (np. 1000); 0 = bez zmian")
 
