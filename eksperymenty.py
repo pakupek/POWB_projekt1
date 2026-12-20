@@ -33,13 +33,14 @@ OUT = Path("eksperymenty")
 # (nazwa, parametry segment_vessels) - pierwszy wariant to ustawienia domyślne main.py
 VARIANTS = [
     ("bazowy", {}),
+    ("próg 1.0", dict(threshold_factor=1.0)),
     ("frangi 0.3", dict(vesselness=0.3)),
-    ("szer. 1000", dict(work_width=1000)),
-    ("szer. 1000 + bez otwarcia", dict(work_width=1000, no_open=True)),
-    ("szer. 1000 + histereza 0.6", dict(work_width=1000, hyst_low=0.6)),
-    ("szer. 1000 + bez otw. + hist. 0.6", dict(work_width=1000, no_open=True, hyst_low=0.6)),
-    ("szer. 1000 + frangi 0.3 + bez otw. + hist. 0.6",
-     dict(work_width=1000, vesselness=0.3, no_open=True, hyst_low=0.6)),
+    ("frangi 0.5", dict(vesselness=0.5)),
+    ("frangi 0.7", dict(vesselness=0.7)),
+    ("frangi 0.5 + próg 1.0", dict(vesselness=0.5, threshold_factor=1.0)),
+    ("frangi 0.5 + próg 1.15", dict(vesselness=0.5, threshold_factor=1.15)),
+    ("frangi 0.5 + hist. 0.8", dict(vesselness=0.5, hyst_low=0.8)),
+    ("frangi 0.5 + próg 1.0 + hist. 0.8", dict(vesselness=0.5, threshold_factor=1.0, hyst_low=0.8)),
 ]
 
 # obrazy do podglądu - po jednym z każdej bazy
