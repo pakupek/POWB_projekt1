@@ -1,7 +1,21 @@
 # Ekstrakcja naczyń krwionośnych dna oka (Dice / IoU)
 
 ## Instalacja
+Wymagany Python 3.10+.
+
+Wariant z `uv` (szybszy):
+
+```bash
+uv venv
+source .venv/bin/activate
+uv pip install -r requirements.txt
 ```
+
+Wariant ze zwykłym `pip`:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
