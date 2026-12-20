@@ -13,9 +13,12 @@ Wyniki w folderze eksperymenty/:
 Użycie:
   python eksperymenty.py              # część strojeniowa (co 3. para)
   python eksperymenty.py --all        # wszystkie pary
+  python eksperymenty.py --szybko     # szybkie sprawdzenie przed długą rundą: tylko 4 obrazy z podglądu
+                                      # (czy działa, ile trwa) -> eksperymenty/szybki_test.md, bez podglądów
 """
 import argparse
 import csv
+import time
 from collections import defaultdict
 from multiprocessing import Pool
 from pathlib import Path
@@ -80,18 +83,20 @@ def tile(gt, pred, label, d, j):
     return t
 
 
-def run_one(pair):
-    im_p, gt_p = pair
+def run_one(job):
+    (im_p, gt_p), previews = job
     rgb, gt = read_rgb(im_p), read_mask(gt_p)
     if gt.shape != rgb.shape[:2]:
         gt = cv2.resize(gt.astype(np.uint8), (rgb.shape[1], rgb.shape[0]),
                         interpolation=cv2.INTER_NEAREST) > 0
     scores, tiles = [], []
     for name, params in VARIANTS:
+        t0 = time.perf_counter()
         pred, _ = segment_vessels(rgb, **params)
+        dt = time.perf_counter() - t0
         d, j = dice_score(pred, gt), iou_score(pred, gt)
-        scores.append((d, j))
-        if im_p.stem in PREVIEW:
+        scores.append((d, j, dt))
+        if previews and im_p.stem in PREVIEW:
             tiles.append(tile(gt, pred, name, d, j))
     return im_p.stem, scores, tiles
 
@@ -99,51 +104,64 @@ def run_one(pair):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--all", action="store_true", help="wszystkie pary zamiast co 3.")
+    ap.add_argument("--szybko", action="store_true",
+                    help="tylko 4 obrazy z podglądu - sprawdzenie przed długą rundą (wyniki: szybki_test.md)")
     ap.add_argument("--jobs", type=int, default=4, help="liczba procesów")
     a = ap.parse_args()
 
     pairs = pair_files(IMAGES, GT)
-    chosen = pairs if a.all else pairs[::3]
-    # podgląd zawsze, nawet jeśli obraz nie należy do części strojeniowej (wtedy nie wchodzi do średnich)
-    extra = [p for p in pairs if p[0].stem in PREVIEW and p not in chosen]
+    if a.szybko:
+        chosen, extra, previews = [p for p in pairs if p[0].stem in PREVIEW], [], False
+        opis, plik = "szybki test: 4 obrazy, po jednym z każdej bazy", "szybki_test"
+    else:
+        chosen = pairs if a.all else pairs[::3]
+        # podgląd zawsze, nawet jeśli obraz nie należy do części strojeniowej (wtedy nie wchodzi do średnich)
+        extra = [p for p in pairs if p[0].stem in PREVIEW and p not in chosen]
+        previews = True
+        opis = "wszystkie pary" if a.all else "część strojeniowa: co 3. para"
+        plik = "wyniki"
     print(f"Pary w średnich: {len(chosen)}, wariantów: {len(VARIANTS)}")
 
     (OUT / "podglad").mkdir(parents=True, exist_ok=True)
-    per_var = defaultdict(list)                    # wariant -> [(baza, d, j)]
+    per_var = defaultdict(list)                    # wariant -> [(baza, d, j, czas)]
+    jobs = [(p, previews) for p in chosen + extra]
     with Pool(a.jobs) as pool:
-        for i, (stem, scores, tiles) in enumerate(pool.imap_unordered(run_one, chosen + extra), 1):
-            print(f"[{i:3d}/{len(chosen) + len(extra)}] {stem}")
+        for i, (stem, scores, tiles) in enumerate(pool.imap_unordered(run_one, jobs), 1):
+            print(f"[{i:3d}/{len(jobs)}] {stem}")
             if tiles:
                 Image.fromarray(np.vstack(tiles)).save(OUT / "podglad" / f"{stem}.jpg", quality=90)
             if any(p[0].stem == stem for p in chosen):
-                for (name, _), (d, j) in zip(VARIANTS, scores):
-                    per_var[name].append((dataset(stem), d, j))
+                for (name, _), (d, j, dt) in zip(VARIANTS, scores):
+                    per_var[name].append((dataset(stem), d, j, dt))
 
     bases = ["HRF", "DRIVE", "CHASE", "STARE"]
     rows = []
     for name, _ in VARIANTS:
         r = per_var[name]
-        row = [name, np.mean([x[1] for x in r]), np.mean([x[2] for x in r])]
+        row = [name, np.mean([x[1] for x in r]), np.mean([x[2] for x in r]),
+               np.mean([x[3] for x in r]), max(x[3] for x in r)]
         for b in bases:
             row.append(np.mean([x[1] for x in r if x[0] == b]))
         rows.append(row)
 
-    with open(OUT / "wyniki.csv", "w", newline="", encoding="utf-8") as f:
+    with open(OUT / f"{plik}.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["wariant", "dice", "iou"] + [f"dice_{b}" for b in bases])
+        w.writerow(["wariant", "dice", "iou", "czas_sr_s", "czas_max_s"] + [f"dice_{b}" for b in bases])
         w.writerows([[r[0]] + [f"{x:.4f}" for x in r[1:]] for r in rows])
 
     base_d = rows[0][1]
-    lines = [f"# Porównanie wariantów ({'wszystkie pary' if a.all else 'część strojeniowa: co 3. para'}, "
-             f"n = {len(per_var[VARIANTS[0][0]])})", "",
-             "| wariant | Dice | IoU | zmiana Dice | " + " | ".join(f"Dice {b}" for b in bases) + " |",
-             "|---|---|---|---|" + "---|" * len(bases)]
+    lines = [f"# Porównanie wariantów ({opis}, n = {len(per_var[VARIANTS[0][0]])})", "",
+             "| wariant | Dice | IoU | zmiana Dice | czas śr. [s] | czas max [s] | "
+             + " | ".join(f"Dice {b}" for b in bases) + " |",
+             "|---|---|---|---|---|---|" + "---|" * len(bases)]
     for r in rows:
-        lines.append(f"| {r[0]} | {r[1]:.4f} | {r[2]:.4f} | {r[1] - base_d:+.4f} | "
-                     + " | ".join(f"{x:.3f}" for x in r[3:]) + " |")
-    lines += ["", "Podgląd: `eksperymenty/podglad/*.jpg` (zielony = trafione, czerwony = nadmiarowe, "
-              "niebieski = pominięte; po prawej powiększony wycinek)."]
-    (OUT / "wyniki.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        lines.append(f"| {r[0]} | {r[1]:.4f} | {r[2]:.4f} | {r[1] - base_d:+.4f} | {r[3]:.1f} | {r[4]:.1f} | "
+                     + " | ".join(f"{x:.3f}" for x in r[5:]) + " |")
+    lines += ["", "Czas = segmentacja jednego zdjęcia (bez wczytywania), przy kilku procesach naraz.",
+              "Podgląd: `eksperymenty/podglad/*.jpg` (zielony = trafione, czerwony = nadmiarowe, "
+              "niebieski = pominięte; po prawej powiększony wycinek)." if previews else
+              "Szybki test nie zapisuje podglądów (nie nadpisuje tych z pełnej rundy)."]
+    (OUT / f"{plik}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
 
