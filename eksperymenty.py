@@ -36,14 +36,8 @@ OUT = Path("eksperymenty")
 # (nazwa, parametry segment_vessels) - pierwszy wariant to ustawienia domyślne main.py
 VARIANTS = [
     ("bazowy", {}),
-    ("próg 1.0", dict(threshold_factor=1.0)),
     ("frangi 0.3", dict(vesselness=0.3)),
-    ("frangi 0.5", dict(vesselness=0.5)),
-    ("frangi 0.7", dict(vesselness=0.7)),
-    ("frangi 0.5 + próg 1.0", dict(vesselness=0.5, threshold_factor=1.0)),
-    ("frangi 0.5 + próg 1.15", dict(vesselness=0.5, threshold_factor=1.15)),
-    ("frangi 0.5 + hist. 0.8", dict(vesselness=0.5, hyst_low=0.8)),
-    ("frangi 0.5 + próg 1.0 + hist. 0.8", dict(vesselness=0.5, threshold_factor=1.0, hyst_low=0.8)),
+    ("detektor linii", dict(method="lines")),
 ]
 
 # obrazy do podglądu - po jednym z każdej bazy
