@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""
+Porównanie wariantów segmentacji (badanie wpływu parametrów).
+
+Domyślnie liczone na części zbioru strojeniowej (co 3. para, ok. 60 obrazów), żeby parametrów
+nie dobierać pod cały zbiór; ostateczny wynik liczy się potem `main.py evaluate` na wszystkich parach.
+
+Wyniki w folderze eksperymenty/:
+  wyniki.md / wyniki.csv  - średnie Dice i IoU dla każdego wariantu (też osobno dla każdej bazy)
+  podglad/<obraz>.jpg     - nakładki dla każdego wariantu: zielony = trafione, czerwony = nadmiarowe,
+                            niebieski = pominięte naczynia (+ powiększony wycinek z cienkimi naczyniami)
+
+Użycie:
+  python eksperymenty.py              # część strojeniowa (co 3. para)
+  python eksperymenty.py --all        # wszystkie pary
+"""
+import argparse
+import csv
+from collections import defaultdict
+from multiprocessing import Pool
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from main import dice_score, iou_score, pair_files, read_mask, read_rgb, segment_vessels
+
+IMAGES = "retina-collected-dataset/retinal_images"
+GT = "retina-collected-dataset/masked_images"
+OUT = Path("eksperymenty")
+
+# (nazwa, parametry segment_vessels) - pierwszy wariant to ustawienia domyślne main.py
+VARIANTS = [
+    ("bazowy", {}),
+    ("frangi 0.3", dict(vesselness=0.3)),
+    ("szer. 1000", dict(work_width=1000)),
+    ("szer. 1000 + bez otwarcia", dict(work_width=1000, no_open=True)),
+    ("szer. 1000 + histereza 0.6", dict(work_width=1000, hyst_low=0.6)),
+    ("szer. 1000 + bez otw. + hist. 0.6", dict(work_width=1000, no_open=True, hyst_low=0.6)),
+    ("szer. 1000 + frangi 0.3 + bez otw. + hist. 0.6",
+     dict(work_width=1000, vesselness=0.3, no_open=True, hyst_low=0.6)),
+]
+
+# obrazy do podglądu - po jednym z każdej bazy
+PREVIEW = ["01_h", "21_training", "Image_01L_1stHO", "im0077.a"]
+
+
+def dataset(name):
+    if name.startswith("Image_"):
+        return "CHASE"
+    if name.startswith("im0"):
+        return "STARE"
+    if "training" in name:
+        return "DRIVE"
+    return "HRF"
+
+
+def overlay(gt, pred):
+    ov = np.zeros(gt.shape + (3,), np.uint8)
+    ov[pred & gt] = (0, 200, 0)
+    ov[pred & ~gt] = (255, 40, 40)
+    ov[~pred & gt] = (40, 120, 255)
+    return ov
+
+
+def tile(gt, pred, label, d, j):
+    """Nakładka całego obrazu + powiększony wycinek (okolica plamki - dużo cienkich naczyń)."""
+    ov = overlay(gt, pred)
+    h, w = gt.shape
+    full = cv2.resize(ov, (600, round(600 * h / w)), interpolation=cv2.INTER_AREA)
+    cy, cx, r = h // 2, w // 2 - w // 8, min(h, w) // 6
+    crop = cv2.resize(ov[cy - r:cy + r, cx - r:cx + r], (full.shape[0], full.shape[0]),
+                      interpolation=cv2.INTER_NEAREST)
+    t = np.hstack([full, np.full((full.shape[0], 6, 3), 255, np.uint8), crop])
+    t = cv2.copyMakeBorder(t, 34, 6, 6, 6, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    cv2.putText(t, f"{label}   Dice={d:.3f} IoU={j:.3f}", (8, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                0.6, (0, 0, 0), 1, cv2.LINE_AA)
+    return t
+
+
+def run_one(pair):
+    im_p, gt_p = pair
+    rgb, gt = read_rgb(im_p), read_mask(gt_p)
+    if gt.shape != rgb.shape[:2]:
+        gt = cv2.resize(gt.astype(np.uint8), (rgb.shape[1], rgb.shape[0]),
+                        interpolation=cv2.INTER_NEAREST) > 0
+    scores, tiles = [], []
+    for name, params in VARIANTS:
+        pred, _ = segment_vessels(rgb, **params)
+        d, j = dice_score(pred, gt), iou_score(pred, gt)
+        scores.append((d, j))
+        if im_p.stem in PREVIEW:
+            tiles.append(tile(gt, pred, name, d, j))
+    return im_p.stem, scores, tiles
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--all", action="store_true", help="wszystkie pary zamiast co 3.")
+    ap.add_argument("--jobs", type=int, default=4, help="liczba procesów")
+    a = ap.parse_args()
+
+    pairs = pair_files(IMAGES, GT)
+    chosen = pairs if a.all else pairs[::3]
+    # podgląd zawsze, nawet jeśli obraz nie należy do części strojeniowej (wtedy nie wchodzi do średnich)
+    extra = [p for p in pairs if p[0].stem in PREVIEW and p not in chosen]
+    print(f"Pary w średnich: {len(chosen)}, wariantów: {len(VARIANTS)}")
+
+    (OUT / "podglad").mkdir(parents=True, exist_ok=True)
+    per_var = defaultdict(list)                    # wariant -> [(baza, d, j)]
+    with Pool(a.jobs) as pool:
+        for i, (stem, scores, tiles) in enumerate(pool.imap_unordered(run_one, chosen + extra), 1):
+            print(f"[{i:3d}/{len(chosen) + len(extra)}] {stem}")
+            if tiles:
+                Image.fromarray(np.vstack(tiles)).save(OUT / "podglad" / f"{stem}.jpg", quality=90)
+            if any(p[0].stem == stem for p in chosen):
+                for (name, _), (d, j) in zip(VARIANTS, scores):
+                    per_var[name].append((dataset(stem), d, j))
+
+    bases = ["HRF", "DRIVE", "CHASE", "STARE"]
+    rows = []
+    for name, _ in VARIANTS:
+        r = per_var[name]
+        row = [name, np.mean([x[1] for x in r]), np.mean([x[2] for x in r])]
+        for b in bases:
+            row.append(np.mean([x[1] for x in r if x[0] == b]))
+        rows.append(row)
+
+    with open(OUT / "wyniki.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["wariant", "dice", "iou"] + [f"dice_{b}" for b in bases])
+        w.writerows([[r[0]] + [f"{x:.4f}" for x in r[1:]] for r in rows])
+
+    base_d = rows[0][1]
+    lines = [f"# Porównanie wariantów ({'wszystkie pary' if a.all else 'część strojeniowa: co 3. para'}, "
+             f"n = {len(per_var[VARIANTS[0][0]])})", "",
+             "| wariant | Dice | IoU | zmiana Dice | " + " | ".join(f"Dice {b}" for b in bases) + " |",
+             "|---|---|---|---|" + "---|" * len(bases)]
+    for r in rows:
+        lines.append(f"| {r[0]} | {r[1]:.4f} | {r[2]:.4f} | {r[1] - base_d:+.4f} | "
+                     + " | ".join(f"{x:.3f}" for x in r[3:]) + " |")
+    lines += ["", "Podgląd: `eksperymenty/podglad/*.jpg` (zielony = trafione, czerwony = nadmiarowe, "
+              "niebieski = pominięte; po prawej powiększony wycinek)."]
+    (OUT / "wyniki.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()
