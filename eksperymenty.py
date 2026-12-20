@@ -36,13 +36,13 @@ OUT = Path("eksperymenty")
 # (nazwa, parametry segment_vessels) - pierwszy wariant to ustawienia domyślne main.py
 VARIANTS = [
     ("bazowy", {}),
-    ("frangi 0.3", dict(vesselness=0.3)),
-    # detektor linii przy szerokości roboczej 1000 px (w pełnej rozdzielczości ok. 57 s na zdjęcie HRF,
-    # zob. szybki_test.md) i kilka progów (domyślny był za niski dla CHASE/STARE)
+    ("bazowy + fov-pad", dict(fov_pad=True)),
+    # detektor linii przy szerokości roboczej 1000 px; w rundzie 3 fałszywy pierścień na brzegu FOV
     ("linie, szer. 1000, próg 0.85", dict(method="lines", work_width=1000)),
+    ("linie, szer. 1000, próg 0.85 + fov-pad", dict(method="lines", work_width=1000, fov_pad=True)),
     ("linie, szer. 1000, próg 1.0", dict(method="lines", work_width=1000, threshold_factor=1.0)),
-    ("linie, szer. 1000, próg 1.15", dict(method="lines", work_width=1000, threshold_factor=1.15)),
-    ("linie, szer. 1000, próg 1.3", dict(method="lines", work_width=1000, threshold_factor=1.3)),
+    ("linie, szer. 1000, próg 1.0 + fov-pad",
+     dict(method="lines", work_width=1000, threshold_factor=1.0, fov_pad=True)),
 ]
 
 # obrazy do podglądu - po jednym z każdej bazy
